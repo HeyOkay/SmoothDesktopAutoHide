@@ -1,10 +1,10 @@
 # Smooth Desktop Icons Auto-Hide
 
-Automatically hides desktop icons when you're not using the desktop and smoothly fades them back in when you are.
+Automatically hides desktop icons when you're not using the desktop and smoothly reveals them with a fade or ripple when you are.
 
-![Demo](https://raw.githubusercontent.com/HeyOkay/SmoothDesktopAutoHide/main/assets/demo.gif)
+![Demo](https://raw.githubusercontent.com/HeyOkay/SmoothDesktopAutoHide/e3dbef46a6b94083301ccb6f2ba49e5b1493a516/assets/ripple-demo.gif)
 
-*Dragging a file onto the desktop reveals the icons with a smooth fade-in; they fade out once the desktop loses focus.*
+*Ripple appearance and hiding from the center and four corners of a desktop filled with neutral Windows icons.*
 
 ## Features
 

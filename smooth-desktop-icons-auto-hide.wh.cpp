@@ -15,11 +15,11 @@
 /*
 # Smooth Desktop Icons Auto-Hide
 
-Automatically hides desktop icons when you're not using the desktop and smoothly fades them back in when you are.
+Automatically hides desktop icons when you're not using the desktop and smoothly reveals them with a fade or ripple when you are.
 
-![Demo](https://raw.githubusercontent.com/HeyOkay/SmoothDesktopAutoHide/main/assets/demo.gif)
+![Demo](https://raw.githubusercontent.com/HeyOkay/SmoothDesktopAutoHide/e3dbef46a6b94083301ccb6f2ba49e5b1493a516/assets/ripple-demo.gif)
 
-*Dragging a file onto the desktop reveals the icons with a smooth fade-in; they fade out once the desktop loses focus.*
+*Ripple appearance and hiding from the center and four corners of a desktop filled with neutral Windows icons.*
 
 ## Features
 
@@ -391,32 +391,47 @@ private:
 
 public:
 
-    HRESULT Upload(const uint32_t* pixels, UINT width, UINT height) noexcept {
+    HRESULT Upload(const uint32_t* pixels, UINT width, UINT height,
+                   const RECT* dirty = nullptr) noexcept {
         HRESULT hr = Ready();
         if (FAILED(hr)) return hr;
         if (!pixels || !ValidSize(width, height)) return E_INVALIDARG;
+        // A new atlas must be initialized in full. Only a published surface
+        // with matching dimensions can retain pixels outside the update.
+        const bool partial = dirty && m_surface && width == m_width && height == m_height;
+        RECT update{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        if (partial) {
+            if (dirty->left < 0 || dirty->top < 0 || dirty->right > static_cast<LONG>(width) ||
+                dirty->bottom > static_cast<LONG>(height) || dirty->right <= dirty->left ||
+                dirty->bottom <= dirty->top) return E_INVALIDARG;
+            update = *dirty;
+        }
         hr = Resize(width, height);
         if (FAILED(hr)) return hr;
         IDCompositionSurface* const drawingSurface = m_pendingSurface ?
             m_pendingSurface.Get() : m_surface.Get();
         Ptr<ID2D1DeviceContext> context;
         POINT offset{};
-        hr = drawingSurface->BeginDraw(nullptr, IID_PPV_ARGS(context.GetAddressOf()), &offset);
+        hr = drawingSurface->BeginDraw(partial ? &update : nullptr,
+            IID_PPV_ARGS(context.GetAddressOf()), &offset);
         if (FAILED(hr)) return hr;
         // The DComp surface owns BeginDraw/EndDraw. Never call those methods
         // on this returned D2D context. Offset is in pixels: fix DPI at 96.
         context->SetDpi(96.0f, 96.0f);
         context->SetTransform(D2D1::Matrix3x2F::Identity());
+        const UINT updateWidth = static_cast<UINT>(update.right - update.left);
+        const UINT updateHeight = static_cast<UINT>(update.bottom - update.top);
         const D2D1_RECT_F destination = D2D1::RectF(
             static_cast<float>(offset.x), static_cast<float>(offset.y),
-            static_cast<float>(offset.x) + width, static_cast<float>(offset.y) + height);
+            static_cast<float>(offset.x) + updateWidth, static_cast<float>(offset.y) + updateHeight);
         context->PushAxisAlignedClip(destination, D2D1_ANTIALIAS_MODE_ALIASED);
         context->Clear(D2D1::ColorF(0, 0.0f));
         Ptr<ID2D1Bitmap1> bitmap;
         const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
             96.0f, 96.0f);
-        hr = context->CreateBitmap(D2D1::SizeU(width, height), pixels, width * 4,
+        const uint32_t* source = pixels + static_cast<size_t>(update.top) * width + update.left;
+        hr = context->CreateBitmap(D2D1::SizeU(updateWidth, updateHeight), source, width * 4,
                                    properties, bitmap.GetAddressOf());
         if (SUCCEEDED(hr)) {
             context->DrawBitmap(bitmap.Get(), &destination, 1.0f,
@@ -460,10 +475,11 @@ public:
         return S_OK;
     }
 
-    HRESULT Upload(const DWORD* pixels, int width, int height) noexcept {
+    HRESULT Upload(const DWORD* pixels, int width, int height,
+                   const RECT* dirty = nullptr) noexcept {
         if (width <= 0 || height <= 0) return E_INVALIDARG;
         return Upload(reinterpret_cast<const uint32_t*>(pixels),
-                      static_cast<UINT>(width), static_cast<UINT>(height));
+                      static_cast<UINT>(width), static_cast<UINT>(height), dirty);
     }
 
     HRESULT SetOpacity(float opacity) noexcept {
@@ -908,7 +924,6 @@ private:
 };
 
 // Internal implementation: retained-bitmap.h
-
 // CPU backing store for native ListView rendering. Transparent premultiplied
 // BGRA content is uploaded when content changes, never once per fade frame.
 struct RetainedBitmap {
@@ -949,10 +964,19 @@ struct RetainedBitmap {
         width = w; height = h;
         return true;
     }
-    bool IsPremultipliedAndTransparent() const {
+    bool IsPremultipliedAndTransparent(const RECT* dirty = nullptr) const {
+        if (!pixels || width <= 0 || height <= 0) return false;
+        const bool partial = dirty && ready;
+        RECT scan{0, 0, width, height};
+        if (partial) {
+            if (dirty->left < 0 || dirty->top < 0 || dirty->right > width ||
+                dirty->bottom > height || dirty->right <= dirty->left ||
+                dirty->bottom <= dirty->top) return false;
+            scan = *dirty;
+        }
         bool transparentBorder = false;
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
+        for (int y = scan.top; y < scan.bottom; ++y) {
+            for (int x = scan.left; x < scan.right; ++x) {
                 const DWORD pixel = pixels[static_cast<size_t>(y) * width + x];
                 const DWORD alpha = pixel >> 24;
                 if ((pixel & 255) > alpha || ((pixel >> 8) & 255) > alpha ||
@@ -961,7 +985,8 @@ struct RetainedBitmap {
                     transparentBorder = true;
             }
         }
-        return transparentBorder;
+        // A ready bitmap already passed the full transparent-border check.
+        return partial || transparentBorder;
     }
 };
 
@@ -2940,6 +2965,7 @@ LRESULT CALLBACK DesktopListSubclassProc(
         const int previousAlpha = tl_paintAlpha;
         if (SUCCEEDED(hr)) {
             const bool full = !wasReady || !sameSize || damageType == ERROR || damageType == NULLREGION;
+            const RECT* dirty = full ? nullptr : &ps.rcPaint;
             SelectClipRgn(state->retained.dc, full ? nullptr : damage);
             PatBlt(state->retained.dc, 0, 0, client.right, client.bottom, BLACKNESS);
             tl_paintAlpha = -1;
@@ -2947,9 +2973,9 @@ LRESULT CALLBACK DesktopListSubclassProc(
                 reinterpret_cast<WPARAM>(state->retained.dc), PRF_CLIENT | PRF_ERASEBKGND);
             SelectClipRgn(state->retained.dc, nullptr);
             GdiFlush();
-            if (!state->retained.IsPremultipliedAndTransparent()) hr = E_INVALIDARG;
+            if (!state->retained.IsPremultipliedAndTransparent(dirty)) hr = E_INVALIDARG;
             if (SUCCEEDED(hr)) hr = state->compositor->Upload(state->retained.pixels,
-                static_cast<UINT>(client.right), static_cast<UINT>(client.bottom));
+                static_cast<UINT>(client.right), static_cast<UINT>(client.bottom), dirty);
             if (SUCCEEDED(hr)) {
                 // Clear only the native GDI plane; the retained visual above
                 // it preserves each icon pixel's alpha over the wallpaper.
@@ -2986,6 +3012,10 @@ LRESULT CALLBACK DesktopListSubclassProc(
         if (target) EndPaint(hWnd, &ps);
         if (damage) DeleteObject(damage);
         state->compositionPainting = false;
+        // The removed composition tree held every icon. BeginPaint above was
+        // clipped to the old damage region, so restore the entire native plane
+        // before another input message can reach otherwise invisible items.
+        if (FAILED(hr)) RepaintList(state);
         return 0;
     }
 
@@ -3269,8 +3299,6 @@ LRESULT CALLBACK DesktopShellSubclassProc(
     }
 
     if (uMsg == g_msgShow) {
-        ShowIcons(state);
-
         if (state->focusListAfterShow) {
             state->focusListAfterShow = false;
 
@@ -3278,8 +3306,14 @@ LRESULT CALLBACK DesktopShellSubclassProc(
                 IsWindow(state->list) &&
                 IsWindowVisible(state->list)) {
                 SetFocus(state->list);
+                // Focus may expand a native label and invalidate its bounds.
+                // Finish that pending content update while still hidden, before
+                // collecting Ripple clips and starting the compositor timeline.
+                UpdateWindow(state->list);
             }
         }
+
+        ShowIcons(state);
 
         return 0;
     }
