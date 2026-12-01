@@ -9,27 +9,30 @@ Automatically hides desktop icons when you're not using the desktop and smoothly
 ## Features
 
 - **Auto-hide.** Icons fade out a few seconds after you leave the desktop. The countdown is paused while the desktop is the active surface, so icons never disappear while you're looking at them.
-- **Click to show.** A single click on empty desktop reveals the icons. Mouse movement alone never does.
+- **Click to show.** Choose a single or double left click to reveal hidden icons (single by default). Invisible icon positions do not obstruct the gesture. Mouse movement alone never reveals icons.
 - **Double-click to hide.** Double-click empty desktop to hide the icons right away.
 - **Drag & drop.** Dragging a file onto the desktop reveals the icons before you drop it.
-- **Win+D and Show desktop.** Showing the desktop with `Win+D`, the taskbar's **Show desktop** button, or by minimizing the last window reveals the icons; leaving it starts a fresh countdown.
+- **Reveal on desktop activation.** A separate option controls reveal when using `Win+D`, the taskbar's **Show desktop** button, or minimizing the last window. It is enabled by default and never blocks these Windows actions. Manual clicks, drag and keyboard reveal work independently.
 - **Smooth fade.** Configurable duration, no wallpaper dimming, works on all Virtual Desktops.
 - **Safe while hidden.** Hidden icons can't be clicked and are deselected. Pressing a key on the desktop (including Delete, F2, Ctrl+A) reveals them instead of acting on invisible files.
+- **Frame while hidden.** Holding the left button and dragging draws a frame without revealing icons or selecting invisible files. A click reveals only after release; ordinary selection and file dragging remain native when icons are visible.
 
 ## How this differs from similar mods
 
-- **[ZenDesktop: Desktop Icon Toggle and Auto-Hide](https://windhawk.net/mods/zen-desktop-toggle-icons)** toggles icons by double-click and hides them after N seconds without any input anywhere in the system (`GetLastInputInfo()`), restoring them on any input. This mod instead ties auto-hide to the desktop itself: the countdown starts when the desktop stops being the active surface and is paused while you're on it. It also adds a smooth fade, reveals the icons with a *single* click on empty desktop, and reveals them when a file is dragged onto the desktop.
-- **[Desktop Icon Section Auto-Hide & Fluent Hover Reveal](https://windhawk.net/mods/desktop-icon-section-autohide)** reveals icons on hover and offers modes, per-app pinning and click-and-hold peek. This mod deliberately does **not** react to mouse movement: icons appear only on an explicit action (click, drag, desktop activation) and stay while the desktop is in use. It has no modes or whitelist and only three settings.
+- **[ZenDesktop: Desktop Icon Toggle and Auto-Hide](https://windhawk.net/mods/zen-desktop-toggle-icons)** toggles icons by double-click and hides them after N seconds without any input anywhere in the system (`GetLastInputInfo()`), restoring them on any input. This mod instead ties auto-hide to the desktop itself: the countdown starts when the desktop stops being the active surface and is paused while you're on it. It also adds a smooth fade, reveals the icons with a configurable single or double left click, and reveals them when a file is dragged onto the desktop.
+- **[Desktop Icon Section Auto-Hide & Fluent Hover Reveal](https://windhawk.net/mods/desktop-icon-section-autohide)** reveals icons on hover and offers modes, per-app pinning and click-and-hold peek. This mod deliberately does **not** react to mouse movement: icons appear on clicks, drag, keyboard input or optional desktop activation, and stay while the desktop is in use. Settings cover hide timing, animation and reveal behavior.
 
 ## How it works
 
-The desktop icon list is never hidden or made transparent as a window. Instead, the mod blends the icons, labels and selection highlights onto the wallpaper with the current opacity while Explorer paints them. Showing and hiding react to events (clicks, drag & drop, the desktop becoming the active window) rather than constant polling, so the mod does nothing while idle. When the mod is disabled, everything is restored to Explorer's normal state.
+The desktop icon list remains the native Explorer control and handles clicks, selection, editing and drag & drop. Its icon image is refreshed when Explorer repaints changed content. Windows DirectComposition animates that transparent image independently of Explorer's message queue. The desktop window is never made layered, and the wallpaper is not part of the fading image. Showing and hiding react to events rather than constant polling. Disabling the mod releases the composition target and restores normal Explorer painting. If composition cannot be initialized, native paint-time fading is kept as a fallback.
 
 ## Settings
 
 - **Enable Auto-hide** — hide icons automatically after leaving the desktop. When off, icons start visible and are hidden only by double-clicking empty desktop.
 - **Hide after seconds** — delay before icons are hidden (1–60, default 5).
 - **Animation duration (ms)** — fade duration (50–1000, default 250).
+- **Left clicks to show** — single or double, default single.
+- **Reveal on desktop activation** — reveal on Win+D, the taskbar Show desktop button, and minimizing the last window (default enabled).
 
 ## Credits
 
