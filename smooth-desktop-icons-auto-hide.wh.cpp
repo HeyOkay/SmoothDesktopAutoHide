@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              smooth-desktop-icons-auto-hide
 // @name            Smooth Desktop Icons Auto-Hide
-// @description     Smoothly auto-hide Windows desktop icons with click-to-show, double-click-to-hide, drag reveal and configurable fade animation.
+// @description     Smoothly auto-hide Windows desktop icons with click-to-show, double-click-to-hide, drag reveal and configurable fade or ripple animation.
 // @version         0.15.0
 // @author          HeyOkay
 // @github           https://github.com/HeyOkay
@@ -28,7 +28,7 @@ Automatically hides desktop icons when you're not using the desktop and smoothly
 - **Double-click to hide.** Double-click empty desktop to hide the icons right away.
 - **Drag & drop.** Dragging a file onto the desktop reveals the icons before you drop it.
 - **Reveal on desktop activation.** A separate option controls reveal when using `Win+D`, the taskbar's **Show desktop** button, or minimizing the last window. It is enabled by default and never blocks these Windows actions. Manual clicks, drag and keyboard reveal work independently.
-- **Smooth fade.** Configurable duration, no wallpaper dimming, works on all Virtual Desktops.
+- **Smooth fade or ripple.** Fade is the default. Optional Ripple animates icons outward from the pointer with configurable spread and scale. No wallpaper dimming; works on all Virtual Desktops.
 - **Safe while hidden.** Hidden icons can't be clicked and are deselected. Pressing a key on the desktop (including Delete, F2, Ctrl+A) reveals them instead of acting on invisible files.
 - **Frame while hidden.** Holding the left button and dragging draws a frame without revealing icons or selecting invisible files. A click reveals only after release; ordinary selection and file dragging remain native when icons are visible.
 
@@ -45,11 +45,16 @@ The desktop icon list remains the native Explorer control and handles clicks, se
 
 - **Enable Auto-hide** — hide icons automatically after leaving the desktop. When off, icons start visible and are hidden only by double-clicking empty desktop.
 - **Hide after seconds** — delay before icons are hidden (1–60, default 5).
-- **Animation duration (ms)** — fade duration (50–1000, default 250).
+- **Animation duration (ms)** — fade or per-icon Ripple duration (50–1000, default 250).
+- **Effect** — Fade (default) or Ripple. Ripple requires DirectComposition; unsupported layouts use Fade.
+- **Ripple spread (ms)** — delay across the wave (0–1500, default 380).
+- **Ripple minimum scale (%)** — smallest icon scale (10–100, default 55).
 - **Left clicks to show** — single or double, default single.
 - **Reveal on desktop activation** — reveal on Win+D, the taskbar Show desktop button, and minimizing the last window (default enabled).
 
 ## Credits
+
+- Optional Ripple is adapted from [PR #1](https://github.com/HeyOkay/SmoothDesktopAutoHide/pull/1) by [wjjkld](https://github.com/wjjkld), preserving the current DirectComposition renderer and native desktop gestures.
 
 - The paint-time opacity technique (blending icon and label drawing instead of making the ListView layered) follows [desktop-icon-section-autohide](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/desktop-icon-section-autohide.wh.cpp) by Piyush Das, which builds on [desktop-icons-transparency](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/desktop-icons-transparency.wh.cpp) by zed712969-crypto.
 - Inspired by [ZenDesktop: Desktop Icon Toggle and Auto-Hide](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/zen-desktop-toggle-icons.wh.cpp) by Lanbo, including its desktop window discovery approach (CreateWindowExW hook, `Progman`/`WorkerW` enumeration, subclassing `SHELLDLL_DefView` and `SysListView32`).
@@ -66,7 +71,18 @@ The desktop icon list remains the native Explorer control and handles clicks, se
   $description: "Inactivity time before icons are hidden. Range: 1-60."
 - animationDuration: 250
   $name: Animation duration (ms)
-  $description: "Fade duration. Range: 50-1000 ms."
+  $description: "Fade or per-icon Ripple duration. Range: 50-1000 ms."
+- effect: fade
+  $name: Effect
+  $options:
+  - fade: Fade
+  - ripple: Ripple
+- rippleSpread: 380
+  $name: Ripple spread (ms)
+  $description: "Wave delay from nearest to farthest icon. Range: 0-1500 ms."
+- minScale: 55
+  $name: Ripple minimum scale (%)
+  $description: "Smallest icon scale during Ripple. Range: 10-100%."
 - clicksToShow: single
   $name: Left clicks to show
   $description: "Choose one or two left clicks to reveal hidden desktop icons."
@@ -86,6 +102,7 @@ The desktop icon list remains the native Explorer control and handles clicks, se
 #include <uxtheme.h>
 #include <mmsystem.h>
 #include <atomic>
+#include <vector>
 // Shared press/drag policy (embedded).
 #include <cstdint>
 
@@ -177,7 +194,6 @@ inline bool ShouldReveal(RevealSource source, bool mouseAwaitingDouble,
 
 #include <windhawk_utils.h>
 // Internal implementation: composition-renderer.h
-
 #include <windows.h>
 #include <d3d11.h>
 #include <d2d1_1.h>
@@ -188,6 +204,140 @@ inline bool ShouldReveal(RevealSource source, bool mouseAwaitingDouble,
 #include <climits>
 #include <cwchar>
 #include <limits>
+#include <vector>
+#include <new>
+#include <algorithm>
+#include <cmath>
+
+// Every cubic is evaluated at (seconds - begin), matching DComp AddCubic.
+// Opacity is deliberately not clamped here: DComp clamps visual opacity after
+// evaluating the polynomial, including the reversal correction.
+namespace RippleCurves {
+struct Cubic {
+    double begin, value, linear, quadratic, cubic;
+};
+struct Track {
+    Cubic segments[3]{};
+    unsigned count = 0;
+    double end = 0;
+    double valueAtEnd = 0;
+};
+
+inline double ClampUnit(double v) { return std::clamp(v, 0.0, 1.0); }
+inline double Polynomial(const Cubic& c, double t) {
+    return ((c.cubic * t + c.quadratic) * t + c.linear) * t + c.value;
+}
+inline double Evaluate(const Track& track, double seconds) {
+    if (track.count == 0 || seconds >= track.end) return track.valueAtEnd;
+    seconds = std::max(0.0, seconds);
+    unsigned i = track.count - 1;
+    while (i && seconds < track.segments[i].begin) --i;
+    return Polynomial(track.segments[i], seconds - track.segments[i].begin);
+}
+
+// Reject nonfinite coefficients, unordered segments, and nonfinite values at
+// the endpoints and interior extrema. Bounds are checked by the visual caller;
+// scale overshoot and opacity correction outside [0,1] are intentional.
+inline bool IsValid(const Track& track) {
+    if (track.count > 3 || !std::isfinite(track.end) || track.end < 0 ||
+        !std::isfinite(track.valueAtEnd)) return false;
+    if (!track.count) return track.end == 0;
+    if (track.segments[0].begin != 0) return false;
+    for (unsigned i = 0; i < track.count; ++i) {
+        const auto& c = track.segments[i];
+        const double end = i + 1 < track.count ? track.segments[i + 1].begin : track.end;
+        if (!std::isfinite(c.begin) || c.begin < 0 || !(end > c.begin) ||
+            !std::isfinite(c.value) || !std::isfinite(c.linear) ||
+            !std::isfinite(c.quadratic) || !std::isfinite(c.cubic)) return false;
+        const double duration = end - c.begin;
+        if (!std::isfinite(Polynomial(c, duration))) return false;
+        const auto checkRoot = [&](double t) {
+            return !(t > 0 && t < duration) || std::isfinite(Polynomial(c, t));
+        };
+        // Normalize the derivative before computing its discriminant to avoid
+        // overflow in validation even when a caller supplies huge coefficients.
+        const double norm = std::max({std::abs(c.cubic), std::abs(c.quadratic), std::abs(c.linear)});
+        if (!norm) continue;
+        const double a = 3 * (c.cubic / norm), b = 2 * (c.quadratic / norm), d = c.linear / norm;
+        if (!a) { if (b && !checkRoot(-d / b)) return false; }
+        else {
+            const double discriminant = b*b - 4*a*d;
+            if (discriminant >= 0) {
+                const double r = std::sqrt(discriminant);
+                if (!checkRoot((-b + r)/(2*a)) || !checkRoot((-b - r)/(2*a))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+namespace Detail {
+inline void Add(Track& track, double begin, double u, double perSeconds,
+                double a, double b, double c, double d) {
+    const double inv = 1 / perSeconds;
+    track.segments[track.count++] = {
+        begin, ((d*u + c)*u + b)*u + a,
+        ((3*d*u + 2*c)*u + b)*inv, (c + 3*d*u)*inv*inv, d*inv*inv*inv};
+}
+inline bool Inputs(double startU, double delay, double perSeconds) {
+    return std::isfinite(startU) && startU >= 0 && startU <= 1 &&
+           std::isfinite(delay) && delay >= 0 &&
+           std::isfinite(perSeconds) && perSeconds > 0;
+}
+inline Track Finish(Track track, double finalValue) {
+    if (IsValid(track)) return track;
+    Track fallback;
+    fallback.valueAtEnd = finalValue;
+    return fallback;
+}
+} // namespace Detail
+
+inline Track MakeOpacity(bool showing, double startU, double offset,
+                         double delay, double perSeconds) {
+    Track track;
+    track.valueAtEnd = showing ? 1 : 0;
+    if (!Detail::Inputs(startU, delay, perSeconds) || !std::isfinite(offset) || startU == 1) return track;
+    track.end = delay + (1 - startU)*perSeconds;
+    const auto add = [&](double begin, double u) {
+        if (showing && u < 0.625) Detail::Add(track, begin, u, perSeconds, 0, 0, 7.68, -8.192);
+        else if (showing) Detail::Add(track, begin, u, perSeconds, 1, 0, 0, 0);
+        else Detail::Add(track, begin, u, perSeconds, 1, 0, -3, 2);
+        // Express correction locally, avoiding subtraction of two enormous
+        // terms when a reversal happens very close to the terminal progress.
+        auto& segment = track.segments[track.count - 1];
+        segment.value += offset * ((1-u) / (1-startU));
+        segment.linear -= (offset / (1-startU)) / perSeconds;
+    };
+    if (delay > 0) {
+        add(0, startU);
+        track.segments[0].linear = track.segments[0].quadratic = track.segments[0].cubic = 0;
+    }
+    add(delay, startU);
+    if (showing && startU < 0.625) add(delay + (0.625 - startU)*perSeconds, 0.625);
+    return Detail::Finish(track, track.valueAtEnd);
+}
+
+inline Track MakeScale(bool showing, double startU, double delay,
+                       double perSeconds, double minScale) {
+    Track track;
+    const bool validScale = std::isfinite(minScale) && minScale >= 0 && minScale <= 1;
+    track.valueAtEnd = showing ? 1 : (validScale ? minScale : 1);
+    if (!validScale || !Detail::Inputs(startU, delay, perSeconds) || startU == 1) return track;
+    track.end = delay + (1 - startU)*perSeconds;
+    constexpr double c1 = 1.70158, c3 = c1 + 1;
+    const double s = 1 - minScale;
+    const auto add = [&](double begin) {
+        if (showing) Detail::Add(track, begin, startU, perSeconds, minScale, s*(3*c3-2*c1), s*(c1-3*c3), s*c3);
+        else Detail::Add(track, begin, startU, perSeconds, 1, 0, s*c1, -s*c3);
+    };
+    if (delay > 0) {
+        add(0);
+        track.segments[0].linear = track.segments[0].quadratic = track.segments[0].cubic = 0;
+    }
+    add(delay);
+    return Detail::Finish(track, track.valueAtEnd);
+}
+} // namespace RippleCurves
 
 // Windhawk's bundled MinGW header omits this Windows 8 export declaration.
 extern "C" HRESULT WINAPI D2D1CreateDevice(IDXGIDevice*,
@@ -201,6 +351,13 @@ extern "C" HRESULT WINAPI D2D1CreateDevice(IDXGIDevice*,
 class CompositionRenderer final {
     template <typename T> using Ptr = Microsoft::WRL::ComPtr<T>;
 public:
+    struct RippleSpec {
+        RECT bounds;
+        RECT icon;
+        double delaySeconds = 0;
+        double startProgress = 0;
+        double opacityOffset = 0;
+    };
     CompositionRenderer() = default;
     CompositionRenderer(const CompositionRenderer&) = delete;
     CompositionRenderer& operator=(const CompositionRenderer&) = delete;
@@ -273,6 +430,12 @@ public:
             // Only publish replacement content after all of its pixels have
             // been drawn successfully. Resize/opacity commits never attach an
             // uninitialized pending surface or alter the displayed geometry.
+            // A resized atlas invalidates cached item clips. The caller
+            // settles any active ripple before a layout/size change.
+            hr = ClearRipple();
+            if (FAILED(hr)) return hr;
+            m_rippleVisuals.clear();
+            m_rippleLayer.Reset();
             hr = m_visual->SetContent(m_pendingSurface.Get());
             if (FAILED(hr)) return hr;
             if (m_ownWindow && !SetWindowPos(m_window, HWND_BOTTOM, 0, 0, width, height,
@@ -307,6 +470,8 @@ public:
         HRESULT hr = Ready();
         if (FAILED(hr)) return hr;
         if (!ValidOpacity(opacity)) return E_INVALIDARG;
+        hr = ClearRipple();
+        if (FAILED(hr)) return hr;
         hr = m_opacity->SetOpacity(opacity);
         return FAILED(hr) ? hr : m_composition->Commit();
     }
@@ -386,6 +551,8 @@ public:
         if (!ValidOpacity(from) || !ValidOpacity(to) || !std::isfinite(seconds) ||
             seconds < 0.0) return E_INVALIDARG;
         if (seconds == 0.0 || from == to) return SetOpacity(to);
+        hr = ClearRipple();
+        if (FAILED(hr)) return hr;
         const double delta = static_cast<double>(to) - from;
         const double quadratic = 3.0 * delta / (seconds * seconds);
         const double cubic = -2.0 * delta / (seconds * seconds * seconds);
@@ -400,6 +567,105 @@ public:
         if (SUCCEEDED(hr)) hr = m_opacity->SetOpacity(animation.Get());
         return FAILED(hr) ? hr : m_composition->Commit();
     }
+
+    // Cache only visuals/transforms. All items sample the same initialized
+    // retained atlas; no per-icon texture copies and no per-frame uploads.
+    HRESULT PrepareRipple(const RippleSpec* items, size_t count) noexcept {
+        HRESULT hr = Ready();
+        if (FAILED(hr)) return hr;
+        if (!m_surface || !items || !count || count > 1024) return E_INVALIDARG;
+        bool same = count == m_rippleVisuals.size();
+        for (size_t i = 0; i < count; ++i) {
+            if (!ValidRipple(items[i])) return E_INVALIDARG;
+            if (same && (!EqualRect(&items[i].bounds, &m_rippleVisuals[i].bounds) ||
+                         !EqualRect(&items[i].icon, &m_rippleVisuals[i].icon))) same = false;
+        }
+        if (same) return S_OK;
+        // Never replace live geometry underneath an animation.
+        if (m_rippleActive) return E_UNEXPECTED;
+        Ptr<IDCompositionVisual2> layer;
+        std::vector<RippleVisual> replacement;
+        try { replacement.resize(count); }
+        catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+        hr = m_composition->CreateVisual(layer.GetAddressOf());
+        for (size_t i = 0; SUCCEEDED(hr) && i < count; ++i) {
+            auto& item = replacement[i];
+            item.bounds = items[i].bounds;
+            item.icon = items[i].icon;
+            hr = m_composition->CreateVisual(item.root.GetAddressOf());
+            if (SUCCEEDED(hr)) hr = m_composition->CreateEffectGroup(item.opacity.GetAddressOf());
+            if (SUCCEEDED(hr)) hr = item.root->SetEffect(item.opacity.Get());
+            RECT icon{};
+            if (!IntersectRect(&icon, &item.bounds, &item.icon)) { hr = E_INVALIDARG; break; }
+            const RECT clips[5] = {
+                icon,
+                {item.bounds.left, item.bounds.top, item.bounds.right, icon.top},
+                {item.bounds.left, icon.bottom, item.bounds.right, item.bounds.bottom},
+                {item.bounds.left, icon.top, icon.left, icon.bottom},
+                {icon.right, icon.top, item.bounds.right, icon.bottom}
+            };
+            for (size_t part = 0; SUCCEEDED(hr) && part < 5; ++part) {
+                if (IsRectEmpty(&clips[part])) continue;
+                auto& visual = item.parts[part];
+                hr = m_composition->CreateVisual(visual.GetAddressOf());
+                if (SUCCEEDED(hr)) hr = visual->SetContent(m_surface.Get());
+                const RECT& clip = clips[part];
+                if (SUCCEEDED(hr)) hr = visual->SetClip(D2D1::RectF(
+                    static_cast<float>(clip.left), static_cast<float>(clip.top),
+                    static_cast<float>(clip.right), static_cast<float>(clip.bottom)));
+                if (SUCCEEDED(hr)) hr = visual->SetBitmapInterpolationMode(
+                    part ? DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR :
+                           DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+                if (!part && SUCCEEDED(hr)) {
+                    hr = m_composition->CreateScaleTransform(item.scale.GetAddressOf());
+                    if (SUCCEEDED(hr)) hr = item.scale->SetCenterX(
+                        static_cast<float>((static_cast<double>(item.icon.left) + item.icon.right) * 0.5));
+                    if (SUCCEEDED(hr)) hr = item.scale->SetCenterY(
+                        static_cast<float>((static_cast<double>(item.icon.top) + item.icon.bottom) * 0.5));
+                    if (SUCCEEDED(hr)) hr = visual->SetTransform(item.scale.Get());
+                }
+                if (SUCCEEDED(hr)) hr = item.root->AddVisual(visual.Get(), TRUE, nullptr);
+            }
+            if (SUCCEEDED(hr)) hr = layer->AddVisual(item.root.Get(), TRUE, nullptr);
+        }
+        if (FAILED(hr)) return hr;
+        m_rippleVisuals.swap(replacement);
+        m_rippleLayer = layer;
+        return S_OK;
+    }
+
+    HRESULT AnimateRipple(const RippleSpec* items, size_t count, bool showing,
+                          double perSeconds, double minScale) noexcept {
+        if (!std::isfinite(perSeconds) || perSeconds < 0.05 || perSeconds > 1 ||
+            !std::isfinite(minScale) || minScale < 0.1 || minScale > 1) return E_INVALIDARG;
+        HRESULT hr = PrepareRipple(items, count);
+        if (FAILED(hr)) return hr;
+        for (size_t i = 0; SUCCEEDED(hr) && i < count; ++i) {
+            const auto& spec = items[i];
+            auto& item = m_rippleVisuals[i];
+            const auto opacity = RippleCurves::MakeOpacity(showing, spec.startProgress,
+                spec.opacityOffset, spec.delaySeconds, perSeconds);
+            const auto scale = RippleCurves::MakeScale(showing, spec.startProgress,
+                spec.delaySeconds, perSeconds, minScale);
+            Ptr<IDCompositionAnimation> alphaAnimation, scaleAnimation;
+            hr = MakeTrack(opacity, alphaAnimation);
+            if (SUCCEEDED(hr)) hr = MakeTrack(scale, scaleAnimation);
+            if (SUCCEEDED(hr)) hr = item.opacity->SetOpacity(alphaAnimation.Get());
+            if (SUCCEEDED(hr)) hr = item.scale->SetScaleX(scaleAnimation.Get());
+            if (SUCCEEDED(hr)) hr = item.scale->SetScaleY(scaleAnimation.Get());
+        }
+        if (FAILED(hr)) return hr;
+        // The global alpha must not multiply the individual ripple alphas.
+        hr = m_opacity->SetOpacity(1.0f);
+        if (SUCCEEDED(hr)) hr = m_visual->SetContent(nullptr);
+        if (SUCCEEDED(hr) && !m_rippleActive)
+            hr = m_visual->AddVisual(m_rippleLayer.Get(), TRUE, nullptr);
+        if (FAILED(hr)) return hr;
+        m_rippleActive = true;
+        return m_composition->Commit();
+    }
+
+    bool RippleActive() const noexcept { return m_rippleActive; }
 
     // Prepare replacement storage only. Published surface and host dimensions
     // remain unchanged until Upload succeeds and commits the initialized image.
@@ -432,6 +698,7 @@ public:
             const HRESULT commit = m_composition->Commit();
             if (SUCCEEDED(result)) result = commit;
         }
+        m_rippleVisuals.clear(); m_rippleLayer.Reset(); m_rippleActive = false;
         m_pendingSurface.Reset(); m_surface.Reset(); m_opacity.Reset(); m_visual.Reset(); m_target.Reset();
         for (auto& part : m_marqueeParts) part.Reset();
         m_marquee.Reset(); m_marqueeBorder.Reset(); m_marqueeFill.Reset(); m_root.Reset();
@@ -451,6 +718,49 @@ public:
     HWND HostWindow() const noexcept { return m_window; }
 
 private:
+    struct RippleVisual {
+        RECT bounds{}, icon{};
+        Ptr<IDCompositionVisual2> root, parts[5];
+        Ptr<IDCompositionEffectGroup> opacity;
+        Ptr<IDCompositionScaleTransform> scale;
+    };
+    static bool ValidRipple(const RippleSpec& item) noexcept {
+        const auto validRect = [](const RECT& r) {
+            constexpr LONG limit = 1048576;
+            return r.left >= -limit && r.top >= -limit && r.right <= limit &&
+                r.bottom <= limit && r.right > r.left && r.bottom > r.top;
+        };
+        RECT intersection{};
+        return validRect(item.bounds) && validRect(item.icon) &&
+            IntersectRect(&intersection, &item.bounds, &item.icon) &&
+            std::isfinite(item.delaySeconds) && item.delaySeconds >= 0 && item.delaySeconds <= 1.5 &&
+            std::isfinite(item.startProgress) && item.startProgress >= 0 && item.startProgress <= 1 &&
+            std::isfinite(item.opacityOffset) && std::abs(item.opacityOffset) <= 1;
+    }
+    HRESULT ClearRipple() noexcept {
+        if (!m_rippleActive) return S_OK;
+        HRESULT hr = m_visual->RemoveVisual(m_rippleLayer.Get());
+        if (FAILED(hr)) return hr;
+        m_rippleActive = false;
+        return m_visual->SetContent(m_surface.Get());
+    }
+    HRESULT MakeTrack(const RippleCurves::Track& track,
+                      Ptr<IDCompositionAnimation>& animation) noexcept {
+        if (!RippleCurves::IsValid(track)) return E_INVALIDARG;
+        HRESULT hr = m_composition->CreateAnimation(animation.GetAddressOf());
+        for (unsigned i = 0; SUCCEEDED(hr) && i < track.count; ++i) {
+            const auto& s = track.segments[i];
+            const double limit = (std::numeric_limits<float>::max)();
+            if (std::abs(s.value) > limit || std::abs(s.linear) > limit ||
+                std::abs(s.quadratic) > limit || std::abs(s.cubic) > limit)
+                return E_INVALIDARG;
+            hr = animation->AddCubic(s.begin, static_cast<float>(s.value),
+                static_cast<float>(s.linear), static_cast<float>(s.quadratic),
+                static_cast<float>(s.cubic));
+        }
+        if (SUCCEEDED(hr)) hr = animation->End(track.end, static_cast<float>(track.valueAtEnd));
+        return hr;
+    }
     HRESULT PaintMarqueeTexture(IDCompositionSurface* surface, COLORREF color,
                                 float alpha) noexcept {
         Ptr<ID2D1DeviceContext> context;
@@ -592,6 +902,9 @@ private:
     Ptr<IDCompositionEffectGroup> m_opacity;
     Ptr<IDCompositionSurface> m_surface;
     Ptr<IDCompositionSurface> m_pendingSurface;
+    Ptr<IDCompositionVisual2> m_rippleLayer;
+    std::vector<RippleVisual> m_rippleVisuals;
+    bool m_rippleActive = false;
 };
 
 // Internal implementation: retained-bitmap.h
@@ -683,6 +996,10 @@ struct Settings {
     bool autoHideEnabled = true;
     int autoHideDelay = 5;
     int animationDuration = 250;
+    std::atomic<bool> ripple{false};
+    std::atomic<int> rippleSpread{380};
+    std::atomic<int> minScale{55};
+    std::atomic<unsigned> effectRevision{0};
     std::atomic<bool> doubleClickToShow{false};
     std::atomic<bool> showOnDesktopActivation{true};
 } g_settings;
@@ -715,6 +1032,11 @@ struct DesktopState {
     BYTE animTo = 0;
     LONGLONG animStart = 0;
     float animDurationMs = 0.0f;
+    bool rippleRunning = false;
+    bool rippleShowing = false;
+    double ripplePerSeconds = 0.25;
+    unsigned effectRevision = 0;
+    std::vector<CompositionRenderer::RippleSpec> rippleItems;
     bool precisionHeld = false;
     CompositionRenderer* compositor = nullptr;
     RetainedBitmap retained{};
@@ -858,6 +1180,17 @@ static bool IsExpectedDesktopShell(HWND shell) {
 }
 
 static void LoadSettings() {
+    const bool oldRipple = g_settings.ripple;
+    const int oldSpread = g_settings.rippleSpread;
+    const int oldScale = g_settings.minScale;
+    const int oldDuration = g_settings.animationDuration;
+    const wchar_t* effect = Wh_GetStringSetting(L"effect");
+    g_settings.ripple = effect && wcscmp(effect, L"ripple") == 0;
+    Wh_FreeStringSetting(effect);
+    int spread = Wh_GetIntSetting(L"rippleSpread");
+    int scale = Wh_GetIntSetting(L"minScale");
+    g_settings.rippleSpread = spread < 0 ? 0 : spread > 1500 ? 1500 : spread;
+    g_settings.minScale = scale < 10 ? 10 : scale > 100 ? 100 : scale;
     const wchar_t* clicks = Wh_GetStringSetting(L"clicksToShow");
     g_settings.doubleClickToShow = clicks && wcscmp(clicks, L"double") == 0;
     Wh_FreeStringSetting(clicks);
@@ -882,6 +1215,10 @@ static void LoadSettings() {
 
     if (g_settings.animationDuration > 1000)
         g_settings.animationDuration = 1000;
+
+    if (oldRipple != g_settings.ripple || oldSpread != g_settings.rippleSpread ||
+        oldScale != g_settings.minScale || oldDuration != g_settings.animationDuration)
+        ++g_settings.effectRevision;
 
     Wh_Log(
         L"Settings: autoHide=%d delay=%d animation=%d",
@@ -1328,6 +1665,8 @@ static void StopComposition(DesktopState* state) {
     CancelOwnedPress(state);
     auto* renderer = state->compositor;
     state->compositor = nullptr;
+    state->rippleRunning = false;
+    state->rippleItems.clear();
     if (renderer) { renderer->Shutdown(); delete renderer; }
     state->retained.Reset();
 }
@@ -1469,6 +1808,8 @@ static void FinishAnimation(
         KillTimer(state->shell, kTimerAnimation);
     EndTimerPrecision(state);
 
+    state->rippleRunning = false;
+    state->rippleItems.clear();
     SetAlpha(state, state->animTo);
 
     state->state =
@@ -1496,12 +1837,149 @@ static void TickAnimation(
         return;
     }
 
+    if (state->rippleRunning) {
+        // Input bookkeeping only: keep the complete per-icon GPU timeline.
+        state->alpha = EaseAlpha(state->animFrom, state->animTo, progress);
+        return;
+    }
+
     SetAlpha(
         state,
         EaseAlpha(
             state->animFrom,
             state->animTo,
             progress));
+}
+
+// Collect native rectangles only at animation start or an Explorer repaint.
+// A conservative fallback keeps unsupported/oversized layouts on uniform Fade.
+static bool CollectRippleItems(DesktopState* state,
+    std::vector<CompositionRenderer::RippleSpec>& items) {
+    const LRESULT count = SendMessageW(state->list, LVM_GETITEMCOUNT, 0, 0);
+    RECT client{};
+    if (count < 1 || count > 1024 || !GetClientRect(state->list, &client)) return false;
+    try {
+        items.clear();
+        items.reserve(static_cast<size_t>(count));
+        for (LRESULT i = 0; i < count; ++i) {
+            CompositionRenderer::RippleSpec item{};
+            item.bounds.left = LVIR_BOUNDS;
+            item.icon.left = LVIR_ICON;
+            if (!SendMessageW(state->list, LVM_GETITEMRECT, i,
+                    reinterpret_cast<LPARAM>(&item.bounds)) ||
+                !SendMessageW(state->list, LVM_GETITEMRECT, i,
+                    reinterpret_cast<LPARAM>(&item.icon))) return false;
+            const RECT& b = item.bounds;
+            const RECT& icon = item.icon;
+            if (b.right <= b.left || b.bottom <= b.top || icon.right <= icon.left ||
+                icon.bottom <= icon.top || b.left < client.left || b.top < client.top ||
+                b.right > client.right || b.bottom > client.bottom ||
+                icon.left < b.left || icon.top < b.top || icon.right > b.right ||
+                icon.bottom > b.bottom) return false;
+            // A shared native atlas already contains composited pixels. Two
+            // overlapping clips would draw the same pixels twice with different
+            // wave delays. Keep free-form overlapping layouts on uniform Fade.
+            for (const auto& previous : items) {
+                const RECT& p = previous.bounds;
+                if (b.left < p.right && p.left < b.right &&
+                    b.top < p.bottom && p.top < b.bottom) return false;
+            }
+            items.push_back(item);
+        }
+    } catch (const std::bad_alloc&) { return false; }
+    return true;
+}
+
+static bool SameRippleGeometry(const std::vector<CompositionRenderer::RippleSpec>& a,
+    const std::vector<CompositionRenderer::RippleSpec>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (!EqualRect(&a[i].bounds, &b[i].bounds) || !EqualRect(&a[i].icon, &b[i].icon))
+            return false;
+    return true;
+}
+
+static double RippleClamp(double u) { return u < 0 ? 0 : u > 1 ? 1 : u; }
+static double RippleSmooth(double u) { u = RippleClamp(u); return u * u * (3 - 2 * u); }
+static double RippleProgress(const CompositionRenderer::RippleSpec& item,
+    double perSeconds, double elapsed) {
+    return RippleClamp(item.startProgress +
+        (elapsed > item.delaySeconds ? elapsed - item.delaySeconds : 0) / perSeconds);
+}
+static double RippleOpacity(bool showing, double u) {
+    return showing ? RippleSmooth(u * 1.6) : 1 - RippleSmooth(u);
+}
+
+static bool TryAnimateRipple(DesktopState* state, BYTE targetAlpha) {
+    if (!g_settings.ripple || !state->compositor || !state->retained.ready) return false;
+    std::vector<CompositionRenderer::RippleSpec> items;
+    if (!CollectRippleItems(state, items)) return false;
+    const bool showing = targetAlpha != 0;
+    const bool reversing = state->rippleRunning && state->rippleShowing != showing &&
+        SameRippleGeometry(state->rippleItems, items);
+    const LONGLONG now = QpcNow();
+    const double elapsed = QpcToMs(now - state->animStart) / 1000.0;
+    POINT origin{};
+    if (!GetCursorPos(&origin) || !ScreenToClient(state->list, &origin)) origin = {};
+    double farthest = 0;
+    for (const auto& item : items) {
+        const double x = (item.icon.left + item.icon.right) * 0.5 - origin.x;
+        const double y = (item.icon.top + item.icon.bottom) * 0.5 - origin.y;
+        const double distance = std::sqrt(x * x + y * y);
+        if (distance > farthest) farthest = distance;
+    }
+    const double perSeconds = g_settings.animationDuration / 1000.0;
+    double remaining = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        auto& item = items[i];
+        double previousOpacity = state->alpha / 255.0;
+        if (reversing) {
+            const auto& old = state->rippleItems[i];
+            const double oldU = RippleProgress(old, state->ripplePerSeconds, elapsed);
+            const double correction = old.startProgress < 1
+                ? 1 - RippleClamp((oldU - old.startProgress) / (1 - old.startProgress)) : 0;
+            previousOpacity = RippleClamp(RippleOpacity(state->rippleShowing, oldU) +
+                old.opacityOffset * correction);
+            item.startProgress = 1 - oldU;
+        } else {
+            // Switching from uniform Fade also starts at its sampled opacity.
+            item.startProgress = showing ? state->alpha / 255.0 : 1 - state->alpha / 255.0;
+        }
+        item.opacityOffset = previousOpacity - RippleOpacity(showing, item.startProgress);
+        const double x = (item.icon.left + item.icon.right) * 0.5 - origin.x;
+        const double y = (item.icon.top + item.icon.bottom) * 0.5 - origin.y;
+        const double distance = std::sqrt(x * x + y * y);
+        item.delaySeconds = (farthest > 0 ? distance / farthest : 0) *
+            g_settings.rippleSpread.load() / 1000.0 * (1 - item.startProgress);
+        const double end = item.delaySeconds + perSeconds * (1 - item.startProgress);
+        if (end > remaining) remaining = end;
+    }
+    const HRESULT hr = state->compositor->AnimateRipple(items.data(), items.size(),
+        showing, perSeconds, g_settings.minScale.load() / 100.0);
+    if (FAILED(hr)) {
+        // Renderer failures must restore native painting rather than leave a
+        // partially installed visual tree covering the desktop.
+        Wh_Log(L"Ripple failed: %08X; restoring native fade", hr);
+        StopComposition(state);
+        state->compositionFailed = true;
+        RepaintList(state);
+        return false;
+    }
+    KillTimer(state->shell, kTimerAnimation);
+    EndTimerPrecision(state);
+    state->rippleItems = std::move(items);
+    state->rippleRunning = true;
+    state->rippleShowing = showing;
+    state->ripplePerSeconds = perSeconds;
+    state->effectRevision = g_settings.effectRevision;
+    state->animFrom = state->alpha;
+    state->animTo = targetAlpha;
+    state->animStart = now;
+    state->animDurationMs = static_cast<float>(remaining * 1000.0);
+    state->state = showing ? IconState::Showing : IconState::Hiding;
+    SetTimer(state->shell, kTimerAnimation,
+        static_cast<UINT>(state->animDurationMs + 1), nullptr);
+    return true;
 }
 
 static void AnimateTo(
@@ -1511,6 +1989,16 @@ static void AnimateTo(
     if (!state || !state->list)
         return;
 
+    if (state->rippleRunning) {
+        const double elapsed = QpcToMs(QpcNow() - state->animStart);
+        if (elapsed >= state->animDurationMs) {
+            // Its completion message may still be queued behind this request.
+            FinishAnimation(state);
+        } else if (state->animTo == targetAlpha) {
+            // Repeated hide/show requests must keep the original wave intact.
+            return;
+        }
+    }
     // Sample the running GPU animation before replacing it, so reversal
     // starts from the same opacity that is currently being presented.
     if (state->compositor &&
@@ -1519,6 +2007,15 @@ static void AnimateTo(
             ? static_cast<float>(QpcToMs(QpcNow() - state->animStart) / state->animDurationMs) : 1;
         state->alpha = EaseAlpha(state->animFrom, state->animTo, t);
     }
+    if (!state->rippleRunning && state->alpha == targetAlpha) {
+        state->animTo = targetAlpha;
+        FinishAnimation(state);
+        return;
+    }
+
+    if (TryAnimateRipple(state, targetAlpha)) return;
+    state->rippleRunning = false;
+    state->rippleItems.clear();
     KillTimer(
         state->shell,
         kTimerAnimation);
@@ -2350,6 +2847,9 @@ static bool HandleOwnedPressInput(DesktopState* state, HWND source, UINT message
 static bool HandleLeftClickDown(DesktopState* state, HWND source, LPARAM position,
         bool shellCoordinates, WPARAM modifiers) {
     if (state->nativePressReplay) return false;
+    // Let native selection/file dragging start against fully visible content.
+    // In particular, its rectangle must not be clipped into per-item visuals.
+    if (state->rippleRunning && state->rippleShowing) FinishAnimation(state);
     if (state->ownedPress.active) CancelOwnedPress(state);
     const bool hidden = state->state == IconState::Hidden || state->state == IconState::Hiding;
     const bool doubleToReveal = g_settings.doubleClickToShow;
@@ -2411,6 +2911,20 @@ LRESULT CALLBACK DesktopListSubclassProc(
     if (uMsg == WM_PAINT && state->compositor && !g_unloading &&
         !state->compositionPainting) {
         state->compositionPainting = true;
+        std::vector<CompositionRenderer::RippleSpec> paintItems;
+        const bool validRippleGeometry = g_settings.ripple && CollectRippleItems(state, paintItems);
+        RECT currentClient{};
+        GetClientRect(hWnd, &currentClient);
+        if (state->rippleRunning && (state->effectRevision != g_settings.effectRevision ||
+            !validRippleGeometry ||
+            !SameRippleGeometry(state->rippleItems, paintItems) ||
+            currentClient.right != state->retained.width ||
+            currentClient.bottom != state->retained.height))
+            FinishAnimation(state);
+        if (!state->compositor) {
+            state->compositionPainting = false;
+            return DesktopListSubclassProc(hWnd, uMsg, wParam, lParam, 0);
+        }
         HRGN damage = CreateRectRgn(0, 0, 0, 0);
         const int damageType = damage ? GetUpdateRgn(hWnd, damage, FALSE) : ERROR;
         RECT client{};
@@ -2445,6 +2959,12 @@ LRESULT CALLBACK DesktopListSubclassProc(
                     reinterpret_cast<WPARAM>(target), 0);
                 tl_paintAlpha = previousAlpha;
                 state->retained.ready = true;
+                if (validRippleGeometry && !state->rippleRunning) {
+                    const HRESULT prepared = state->compositor->PrepareRipple(
+                        paintItems.data(), paintItems.size());
+                    if (FAILED(prepared))
+                        Wh_Log(L"Ripple preparation skipped: %08X", prepared);
+                }
             }
         }
         tl_paintAlpha = previousAlpha;
@@ -2602,8 +3122,13 @@ LRESULT CALLBACK DesktopShellSubclassProc(
         (uMsg == g_msgRefresh && wParam == 0)
             ? GetOrCreateState(hWnd)
             : FindStateByShell(hWnd);
-    if (!state)
+    if (!state) {
+        if (uMsg == g_msgUninit) {
+            WindhawkUtils::RemoveWindowSubclassFromAnyThread(hWnd, DesktopShellSubclassProc);
+            return 1;
+        }
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
 
     if (!g_unloading && HandleOwnedPressInput(state, hWnd, uMsg, wParam, lParam)) return 0;
 
@@ -2633,8 +3158,12 @@ LRESULT CALLBACK DesktopShellSubclassProc(
     }
 
     if (uMsg == g_msgRefresh && wParam == 1) {
-        // Settings changed: keep the current visual state, only restart the
-        // auto-hide countdown with the new delay.
+        if (state->rippleRunning && state->effectRevision != g_settings.effectRevision)
+            FinishAnimation(state);
+        state->effectRevision = g_settings.effectRevision;
+        // Apply settings on the desktop thread and restart the hide countdown.
+        if (g_settings.ripple && state->compositor && !state->rippleRunning)
+            RepaintList(state);
         CancelAutoHide(state);
         CancelOwnedPress(state);
         state->leftClicks.Reset();
@@ -3016,6 +3545,15 @@ static HWND WINAPI HookCreateWindowExW(
     return hWnd;
 }
 
+static BOOL CALLBACK CleanupOrphanDesktopProc(HWND host, LPARAM) {
+    if (!IsDesktopHostWindow(host)) return TRUE;
+    for (HWND shell = nullptr; (shell = FindWindowExW(host, shell,
+            L"SHELLDLL_DefView", nullptr));) {
+        if (IsExpectedDesktopShell(shell)) SendMessageW(shell, g_msgUninit, 0, 0);
+    }
+    return TRUE;
+}
+
 static void Cleanup() {
 
     for (int i = 0;
@@ -3035,6 +3573,7 @@ static void Cleanup() {
         SendMessageW(state->shell, g_msgUninit, 0, 0);
     }
 
+    EnumWindows(CleanupOrphanDesktopProc, 0);
     g_stateCount = 0;
 }
 
@@ -3158,6 +3697,15 @@ void Wh_ModUninit() {
     Cleanup();
 }
 
+static BOOL CALLBACK NotifyDesktopSettingsProc(HWND host, LPARAM) {
+    if (!IsDesktopHostWindow(host)) return TRUE;
+    for (HWND shell = nullptr; (shell = FindWindowExW(host, shell,
+            L"SHELLDLL_DefView", nullptr));) {
+        if (IsExpectedDesktopShell(shell)) PostMessageW(shell, g_msgRefresh, 1, 0);
+    }
+    return TRUE;
+}
+
 void Wh_ModSettingsChanged() {
 
     Wh_Log(
@@ -3165,8 +3713,6 @@ void Wh_ModSettingsChanged() {
 
     LoadSettings();
 
-    // Let the desktop thread apply the new settings to its own state.
-    HWND list = FindExistingDesktopList();
-    if (list)
-        PostMessageW(GetParent(list), g_msgRefresh, 1, 0);
+    // Let each desktop thread apply the new settings to its own state.
+    EnumWindows(NotifyDesktopSettingsProc, 0);
 }

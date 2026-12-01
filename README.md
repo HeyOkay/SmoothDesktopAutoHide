@@ -13,7 +13,7 @@ Automatically hides desktop icons when you're not using the desktop and smoothly
 - **Double-click to hide.** Double-click empty desktop to hide the icons right away.
 - **Drag & drop.** Dragging a file onto the desktop reveals the icons before you drop it.
 - **Reveal on desktop activation.** A separate option controls reveal when using `Win+D`, the taskbar's **Show desktop** button, or minimizing the last window. It is enabled by default and never blocks these Windows actions. Manual clicks, drag and keyboard reveal work independently.
-- **Smooth fade.** Configurable duration, no wallpaper dimming, works on all Virtual Desktops.
+- **Smooth fade or ripple.** Fade is the default. Optional Ripple animates icons outward from the pointer with configurable spread and scale. No wallpaper dimming; works on all Virtual Desktops.
 - **Safe while hidden.** Hidden icons can't be clicked and are deselected. Pressing a key on the desktop (including Delete, F2, Ctrl+A) reveals them instead of acting on invisible files.
 - **Frame while hidden.** Holding the left button and dragging draws a frame without revealing icons or selecting invisible files. A click reveals only after release; ordinary selection and file dragging remain native when icons are visible.
 
@@ -30,11 +30,16 @@ The desktop icon list remains the native Explorer control and handles clicks, se
 
 - **Enable Auto-hide** — hide icons automatically after leaving the desktop. When off, icons start visible and are hidden only by double-clicking empty desktop.
 - **Hide after seconds** — delay before icons are hidden (1–60, default 5).
-- **Animation duration (ms)** — fade duration (50–1000, default 250).
+- **Animation duration (ms)** — fade or per-icon Ripple duration (50–1000, default 250).
+- **Effect** — Fade (default) or Ripple. Ripple requires DirectComposition; unsupported layouts use Fade.
+- **Ripple spread (ms)** — delay across the wave (0–1500, default 380).
+- **Ripple minimum scale (%)** — smallest icon scale (10–100, default 55).
 - **Left clicks to show** — single or double, default single.
 - **Reveal on desktop activation** — reveal on Win+D, the taskbar Show desktop button, and minimizing the last window (default enabled).
 
 ## Credits
+
+- Optional Ripple is adapted from [PR #1](https://github.com/HeyOkay/SmoothDesktopAutoHide/pull/1) by [wjjkld](https://github.com/wjjkld), preserving the current DirectComposition renderer and native desktop gestures.
 
 - The paint-time opacity technique (blending icon and label drawing instead of making the ListView layered) follows [desktop-icon-section-autohide](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/desktop-icon-section-autohide.wh.cpp) by Piyush Das, which builds on [desktop-icons-transparency](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/desktop-icons-transparency.wh.cpp) by zed712969-crypto.
 - Inspired by [ZenDesktop: Desktop Icon Toggle and Auto-Hide](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/zen-desktop-toggle-icons.wh.cpp) by Lanbo, including its desktop window discovery approach (CreateWindowExW hook, `Progman`/`WorkerW` enumeration, subclassing `SHELLDLL_DefView` and `SysListView32`).
