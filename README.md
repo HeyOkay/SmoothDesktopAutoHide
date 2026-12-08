@@ -4,6 +4,10 @@ Automatically hides desktop icons when you're not using the desktop and smoothly
 
 Requires Windows 10 version 1607 or newer on x64, including Windows 11.
 
+![Drag-stack animation](assets/drag-stack-demo.gif)
+
+*Selected icons gather into a stack while dragging and spread into their new positions after dropping.*
+
 ![Demo](https://raw.githubusercontent.com/HeyOkay/SmoothDesktopAutoHide/ce57ace13075e6360b75959a301553bb6703e25b/assets/ripple-demo-short.gif)
 
 *Ripple appearance and hiding from the top-left and bottom-right corners of a desktop filled with neutral Windows icons.*
