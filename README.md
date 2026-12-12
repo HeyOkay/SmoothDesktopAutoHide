@@ -4,7 +4,7 @@ Automatically hides desktop icons when you're not using the desktop and smoothly
 
 Requires Windows 10 version 1607 or newer on x64, including Windows 11.
 
-![Drag-stack animation](assets/drag-stack-demo.gif)
+![Drag-stack animation](https://raw.githubusercontent.com/HeyOkay/SmoothDesktopAutoHide/268b34cd51db8678c7a801d44c8436ef77455f79/assets/drag-stack-demo.gif)
 
 *Selected icons gather into a stack while dragging and spread into their new positions after dropping.*
 
@@ -50,7 +50,8 @@ The desktop icon list remains the native Explorer control and handles clicks, se
 - **Ripple minimum scale (%)** - smallest icon scale (10-100, default 55).
 - **Left clicks to show** - single or double, default single.
 - **Reveal on desktop activation** - reveal on Win+D, the taskbar Show desktop button, and minimizing the last window (default enabled).
-- **Dragging and sorting animation** - lift, gather and spread selected icons during dragging; fade and shrink icons out and back in when sorting (default disabled). Uses **Animation duration** and **Ripple spread**.
+- **Use native Refresh layout** - let Explorer choose icon positions during Refresh (default disabled). With this off, the mod preserves manually arranged positions and gaps when the same unchanged items are present.
+- **Animate icon dragging and sorting** - lift, gather and spread selected icons during dragging; fade and shrink icons out and back in when sorting (default disabled). Uses **Animation duration** and **Ripple spread**.
 
 ## Credits
 
